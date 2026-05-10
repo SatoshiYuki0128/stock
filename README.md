@@ -45,11 +45,15 @@ Response:
   "from": "2021-05-10",
   "to": "2026-05-10",
   "count": 1234,
+  "highestTradePrice": 602.57,
+  "lowestLowToHighest": 97.77,
   "data": [
     {
       "date": "2021-05-10",
-      "high": 602,
-      "low": 589
+      "high": 602.57,
+      "low": 589.12,
+      "highestTradePrice": 602.57,
+      "lowToHighest": 97.77
     }
   ]
 }
