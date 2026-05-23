@@ -1,0 +1,8 @@
+.git
+.idea
+*.log
+*.exe
+Dockerfile
+README.md
+server.err.log
+server.out.log

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,14 +40,38 @@ type DailyRange struct {
 }
 
 type StockRangeResponse struct {
-	Symbol             string       `json:"symbol"`
-	From               string       `json:"from"`
-	To                 string       `json:"to"`
-	Count              int          `json:"count"`
-	HighestTradePrice  *float64     `json:"highestTradePrice"`
-	LowestLowToHighest *float64     `json:"lowestLowToHighest"`
-	TargetPrices       []*float64   `json:"targetPrice"`
-	Data               []DailyRange `json:"data"`
+	Symbol       string        `json:"symbol"`
+	From         string        `json:"from"`
+	To           string        `json:"to"`
+	Count        int           `json:"count"`
+	TargetPrices []TargetPrice `json:"targetPrice"`
+}
+
+type ClosestTargetPriceRequest struct {
+	Symbols    []string `json:"symbols"`
+	Years      int      `json:"years,omitempty"`
+	TotalAsset float64  `json:"totalAsset"`
+}
+
+type ClosestTargetPriceResponse struct {
+	From    string                     `json:"from"`
+	To      string                     `json:"to"`
+	Count   int                        `json:"count"`
+	Results []ClosestTargetPriceResult `json:"results"`
+}
+
+type ClosestTargetPriceResult struct {
+	Symbol           string       `json:"symbol"`
+	LatestTradePrice *float64     `json:"latestTradePrice"`
+	TargetPrice      *TargetPrice `json:"targetPrice"`
+	BuyShares        *float64     `json:"buyShares"`
+	BuyTotalPrice    *float64     `json:"buyTotalPrice"`
+}
+
+type TargetPrice struct {
+	Index             int      `json:"index"`
+	Price             *float64 `json:"price"`
+	DifferencePercent *float64 `json:"differencePercent"`
 }
 
 type apiError struct {
@@ -59,8 +84,9 @@ type yahooChartResponse struct {
 			Timestamp  []int64 `json:"timestamp"`
 			Indicators struct {
 				Quote []struct {
-					High []*float64 `json:"high"`
-					Low  []*float64 `json:"low"`
+					High  []*float64 `json:"high"`
+					Low   []*float64 `json:"low"`
+					Close []*float64 `json:"close"`
 				} `json:"quote"`
 			} `json:"indicators"`
 		} `json:"result"`
@@ -95,6 +121,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /api/stocks/{symbol}/daily-range", s.handleDailyRange)
+	mux.HandleFunc("POST /api/stocks/closest-target-price", s.handleClosestTargetPrice)
 	return mux
 }
 
@@ -118,24 +145,126 @@ func (s *Server) handleDailyRange(w http.ResponseWriter, r *http.Request) {
 	to := s.now().UTC()
 	from := to.AddDate(-years, 0, 0)
 
-	ranges, highestTradePrice, lowestLowToHighest, err := s.fetchDailyRanges(r.Context(), symbol, from, to)
+	ranges, highestTradePrice, lowestLowToHighest, latestTradePrice, err := s.fetchDailyRanges(r.Context(), symbol, from, to)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
-	targetPrices := targetPrices(highestTradePrice, lowestLowToHighest)
+	targetPrices := targetPrices(highestTradePrice, lowestLowToHighest, latestTradePrice)
 
 	writeJSON(w, http.StatusOK, StockRangeResponse{
-		Symbol:             strings.ToUpper(symbol),
-		From:               from.Format(time.DateOnly),
-		To:                 to.Format(time.DateOnly),
-		Count:              len(ranges),
-		HighestTradePrice:  roundFloatPtr(highestTradePrice),
-		LowestLowToHighest: lowestLowToHighest,
-		TargetPrices:       targetPrices,
-		Data:               ranges,
+		Symbol:       strings.ToUpper(symbol),
+		From:         from.Format(time.DateOnly),
+		To:           to.Format(time.DateOnly),
+		Count:        len(ranges),
+		TargetPrices: targetPrices,
 	})
+}
+
+func (s *Server) handleClosestTargetPrice(w http.ResponseWriter, r *http.Request) {
+	var request ClosestTargetPriceRequest
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(request.Symbols) == 0 {
+		writeError(w, http.StatusBadRequest, "symbols must not be empty")
+		return
+	}
+	if request.TotalAsset <= 0 {
+		writeError(w, http.StatusBadRequest, "totalAsset must be greater than 0")
+		return
+	}
+
+	years := defaultYears
+	if request.Years != 0 {
+		if request.Years < 1 || request.Years > 20 {
+			writeError(w, http.StatusBadRequest, "years must be an integer from 1 to 20")
+			return
+		}
+		years = request.Years
+	}
+
+	to := s.now().UTC()
+	from := to.AddDate(-years, 0, 0)
+	results := make([]ClosestTargetPriceResult, 0, len(request.Symbols))
+	for _, rawSymbol := range request.Symbols {
+		symbol := strings.TrimSpace(rawSymbol)
+		if symbol == "" || !symbolPattern.MatchString(symbol) {
+			writeError(w, http.StatusBadRequest, "invalid stock symbol")
+			return
+		}
+
+		_, highestTradePrice, lowestLowToHighest, latestTradePrice, err := s.fetchDailyRanges(r.Context(), symbol, from, to)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+
+		targetPrice := closestTargetPrice(targetPrices(highestTradePrice, lowestLowToHighest, latestTradePrice), latestTradePrice)
+		results = append(results, ClosestTargetPriceResult{
+			Symbol:           strings.ToUpper(symbol),
+			LatestTradePrice: roundFloatPtr(latestTradePrice),
+			TargetPrice:      targetPrice,
+			BuyShares:        buyShares(request.TotalAsset, targetPrice),
+			BuyTotalPrice:    buyTotalPrice(request.TotalAsset, targetPrice),
+		})
+	}
+	sort.Slice(results, func(i, j int) bool {
+		return closestTargetDifferenceLess(results[i].TargetPrice, results[j].TargetPrice)
+	})
+
+	writeJSON(w, http.StatusOK, ClosestTargetPriceResponse{
+		From:    from.Format(time.DateOnly),
+		To:      to.Format(time.DateOnly),
+		Count:   len(results),
+		Results: results,
+	})
+}
+
+func closestTargetDifferenceLess(left, right *TargetPrice) bool {
+	if left == nil || left.DifferencePercent == nil {
+		return false
+	}
+	if right == nil || right.DifferencePercent == nil {
+		return true
+	}
+	return *left.DifferencePercent < *right.DifferencePercent
+}
+
+func buyShares(totalAsset float64, targetPrice *TargetPrice) *float64 {
+	if totalAsset <= 0 || targetPrice == nil || targetPrice.Price == nil || *targetPrice.Price == 0 {
+		return nil
+	}
+
+	weight := targetIndexWeight(targetPrice.Index)
+	shares := totalAsset / 4 * weight / *targetPrice.Price
+	return roundFloatPtr(&shares)
+}
+
+func buyTotalPrice(totalAsset float64, targetPrice *TargetPrice) *float64 {
+	if totalAsset <= 0 || targetPrice == nil {
+		return nil
+	}
+
+	total := totalAsset / 4 * targetIndexWeight(targetPrice.Index)
+	return roundFloatPtr(&total)
+}
+
+func targetIndexWeight(index int) float64 {
+	switch index {
+	case 1:
+		return 1
+	case 2:
+		return 0.6
+	case 3:
+		return 0.3
+	case 4:
+		return 0.1
+	default:
+		return 0
+	}
 }
 
 func parseYears(raw string) (int, error) {
@@ -150,10 +279,10 @@ func parseYears(raw string) (int, error) {
 	return years, nil
 }
 
-func (s *Server) fetchDailyRanges(ctx context.Context, symbol string, from, to time.Time) ([]DailyRange, *float64, *float64, error) {
+func (s *Server) fetchDailyRanges(ctx context.Context, symbol string, from, to time.Time) ([]DailyRange, *float64, *float64, *float64, error) {
 	endpoint, err := url.JoinPath(s.baseURL, "v8", "finance", "chart", symbol)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("build upstream URL: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("build upstream URL: %w", err)
 	}
 
 	values := url.Values{}
@@ -165,35 +294,35 @@ func (s *Server) fetchDailyRanges(ctx context.Context, symbol string, from, to t
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+values.Encode(), nil)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("create upstream request: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("create upstream request: %w", err)
 	}
 	req.Header.Set("User-Agent", "stock-api/1.0")
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("fetch upstream data: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("fetch upstream data: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
+		return nil, nil, nil, nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
 	}
 
 	var payload yahooChartResponse
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, nil, nil, fmt.Errorf("decode upstream data: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("decode upstream data: %w", err)
 	}
 
 	if payload.Chart.Error != nil {
-		return nil, nil, nil, fmt.Errorf("upstream error %s: %s", payload.Chart.Error.Code, payload.Chart.Error.Description)
+		return nil, nil, nil, nil, fmt.Errorf("upstream error %s: %s", payload.Chart.Error.Code, payload.Chart.Error.Description)
 	}
 	if len(payload.Chart.Result) == 0 {
-		return nil, nil, nil, errors.New("upstream returned no chart data")
+		return nil, nil, nil, nil, errors.New("upstream returned no chart data")
 	}
 
 	result := payload.Chart.Result[0]
 	if len(result.Indicators.Quote) == 0 {
-		return nil, nil, nil, errors.New("upstream returned no quote data")
+		return nil, nil, nil, nil, errors.New("upstream returned no quote data")
 	}
 
 	quote := result.Indicators.Quote[0]
@@ -201,6 +330,7 @@ func (s *Server) fetchDailyRanges(ctx context.Context, symbol string, from, to t
 	ranges := make([]DailyRange, 0, count)
 	var highestTradePrice *float64
 	var lowestLowToHighest *float64
+	var latestTradePrice *float64
 	for i := range count {
 		if quote.High[i] != nil && (highestTradePrice == nil || *quote.High[i] > *highestTradePrice) {
 			highestTradePrice = quote.High[i]
@@ -219,8 +349,14 @@ func (s *Server) fetchDailyRanges(ctx context.Context, symbol string, from, to t
 			LowToHighest:      lowToHighest,
 		})
 	}
+	for i := len(quote.Close) - 1; i >= 0; i-- {
+		if quote.Close[i] != nil {
+			latestTradePrice = quote.Close[i]
+			break
+		}
+	}
 
-	return ranges, highestTradePrice, lowestLowToHighest, nil
+	return ranges, highestTradePrice, lowestLowToHighest, latestTradePrice, nil
 }
 
 func lowToHighest(low, highest *float64) *float64 {
@@ -241,7 +377,7 @@ func roundFloatPtr(value *float64) *float64 {
 	return &rounded
 }
 
-func targetPrices(highestTradePrice, lowestLowToHighest *float64) []*float64 {
+func targetPrices(highestTradePrice, lowestLowToHighest, latestTradePrice *float64) []TargetPrice {
 	if highestTradePrice == nil || lowestLowToHighest == nil {
 		return nil
 	}
@@ -249,12 +385,54 @@ func targetPrices(highestTradePrice, lowestLowToHighest *float64) []*float64 {
 	lowestPrice := *highestTradePrice * (*lowestLowToHighest / 100)
 	interval := (*highestTradePrice - lowestPrice) / 4
 
-	prices := make([]*float64, 0, 5)
+	prices := make([]TargetPrice, 0, 5)
 	for i := 0; i <= 4; i++ {
 		price := lowestPrice + interval*float64(i)
-		prices = append(prices, roundFloatPtr(&price))
+		prices = append(prices, TargetPrice{
+			Index:             i + 1,
+			Price:             roundFloatPtr(&price),
+			DifferencePercent: differencePercent(latestTradePrice, &price),
+		})
 	}
+	sort.Slice(prices, func(i, j int) bool {
+		left := prices[i].DifferencePercent
+		right := prices[j].DifferencePercent
+		if left == nil {
+			return false
+		}
+		if right == nil {
+			return true
+		}
+		return *left < *right
+	})
 	return prices
+}
+
+func differencePercent(latestTradePrice, targetPrice *float64) *float64 {
+	if latestTradePrice == nil || targetPrice == nil || *latestTradePrice == 0 {
+		return nil
+	}
+
+	value := (*latestTradePrice - *targetPrice) / *latestTradePrice * 100
+	return roundFloatPtr(&value)
+}
+
+func closestTargetPrice(targetPrices []TargetPrice, latestTradePrice *float64) *TargetPrice {
+	if latestTradePrice == nil {
+		return nil
+	}
+
+	var closest *TargetPrice
+	for i := range targetPrices {
+		price := targetPrices[i].Price
+		if price == nil || *price > *latestTradePrice {
+			continue
+		}
+		if closest == nil || *price > *closest.Price {
+			closest = &targetPrices[i]
+		}
+	}
+	return closest
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
